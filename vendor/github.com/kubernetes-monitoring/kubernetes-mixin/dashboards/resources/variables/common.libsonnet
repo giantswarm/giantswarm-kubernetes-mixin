@@ -1,3 +1,18 @@
+// Copyright kubernetes-mixin Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 local g = import 'github.com/grafana/grafonnet/gen/grafonnet-latest/main.libsonnet';
 local var = g.dashboard.variable;
 
@@ -42,10 +57,11 @@ local var = g.dashboard.variable;
   pod(config, datasourceVar)::
     var.query.new('pod')
     + var.query.withDatasourceFromVariable(datasourceVar)
-    + var.query.queryTypes.withLabelValues(
-      'pod',
-      'kube_pod_info{%(kubeStateMetricsSelector)s, %(clusterLabel)s="$cluster", namespace="$namespace"}' % config,
+    // Metadata can retain deleted pods outside the dashboard's time range.
+    + var.query.queryTypes.withQueryResult(
+      'count by (pod) (count_over_time(kube_pod_info{%(kubeStateMetricsSelector)s, %(clusterLabel)s="$cluster", namespace="$namespace"}[${__range_s}s]))' % config,
     )
+    + var.query.withRegex('/pod="([^"]+)"/')
     + var.query.generalOptions.withLabel('pod')
     + var.query.refresh.onTime()
     + var.query.generalOptions.showOnDashboard.withLabelAndValue()

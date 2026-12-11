@@ -1,6 +1,22 @@
+# Copyright kubernetes-mixin Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 BIN_DIR ?= $(shell pwd)/tmp/bin
 
 JSONNET_VENDOR=vendor
+GRAFANA_DASHBOARD_LINTER_VERSION=v0.1.0
 GRAFANA_DASHBOARD_LINTER_BIN=$(BIN_DIR)/dashboard-linter
 JB_BIN=$(BIN_DIR)/jb
 JSONNET_BIN=$(BIN_DIR)/jsonnet
@@ -11,7 +27,13 @@ MARKDOWNFMT_BIN=$(BIN_DIR)/markdownfmt
 VALE_BIN=$(BIN_DIR)/vale
 PROMTOOL_BIN=$(BIN_DIR)/promtool
 PINT_BIN=$(BIN_DIR)/pint
-TOOLING=$(JB_BIN) $(JSONNETLINT_BIN) $(JSONNET_BIN) $(JSONNETFMT_BIN) $(PROMTOOL_BIN) $(GRAFANA_DASHBOARD_LINTER_BIN) $(MARKDOWNFMT_BIN) $(VALE_BIN) $(PINT_BIN)
+METRICS_BIN=$(BIN_DIR)/required-metrics
+METRICS_FILE=metrics.txt
+MIXIN_SOURCES=mixin.libsonnet config.libsonnet lib/utils.libsonnet
+ADDITIONAL_GROUPING_RULES=tmp/additional-grouping-rules.yaml
+ADDITIONAL_GROUPING_ALERTS=tmp/additional-grouping-alerts.yaml
+TOOLING=$(JB_BIN) $(JSONNETLINT_BIN) $(JSONNET_BIN) $(JSONNETFMT_BIN) $(PROMTOOL_BIN) $(MARKDOWNFMT_BIN) $(VALE_BIN) $(PINT_BIN)
+NPROC ?= $(shell nproc 2>/dev/null || sysctl -n hw.logicalcpu 2>/dev/null || echo 4)
 JSONNETFMT_ARGS=-n 2 --max-blank-lines 2 --string-style s --comment-style s
 SRC_DIR ?=dashboards
 OUT_DIR ?=dashboards_out
@@ -73,7 +95,7 @@ clean-dashboards:
 DASHBOARD_SOURCES = $(shell find $(SRC_DIR) -name '*.libsonnet' 2>/dev/null)
 
 .PHONY: generate
-generate: prometheus_alerts.yaml prometheus_rules.yaml $(OUT_DIR)/.dashboards-generated
+generate: prometheus_alerts.yaml prometheus_rules.yaml $(OUT_DIR)/.dashboards-generated $(METRICS_FILE)
 
 $(JSONNET_VENDOR): $(JB_BIN) jsonnetfile.json
 	$(JB_BIN) install
@@ -84,22 +106,40 @@ fmt: jsonnet-fmt markdownfmt
 .PHONY: jsonnet-fmt
 jsonnet-fmt: $(JSONNETFMT_BIN)
 	@find . -name 'vendor' -prune -o -name '*.libsonnet' -print -o -name '*.jsonnet' -print | \
-		xargs -n 1 -- $(JSONNETFMT_BIN) $(JSONNETFMT_ARGS) -i
+		xargs -n 1 -P $(NPROC) -- $(JSONNETFMT_BIN) $(JSONNETFMT_ARGS) -i
 
 .PHONY: markdownfmt
 markdownfmt: $(MARKDOWNFMT_BIN)
 	@for file in $(MD_FILES); do $(MARKDOWNFMT_BIN) -w -gofmt $$file; done
 
-prometheus_alerts.yaml: $(JSONNET_BIN) mixin.libsonnet lib/alerts.jsonnet alerts/*.libsonnet
+prometheus_alerts.yaml: $(JSONNET_BIN) $(MIXIN_SOURCES) lib/alerts.jsonnet alerts/*.libsonnet
 	@$(JSONNET_BIN) -J vendor -S lib/alerts.jsonnet > $@
 
-prometheus_rules.yaml: $(JSONNET_BIN) mixin.libsonnet lib/rules.jsonnet rules/*.libsonnet
+prometheus_rules.yaml: $(JSONNET_BIN) $(MIXIN_SOURCES) lib/rules.jsonnet rules/*.libsonnet
 	@$(JSONNET_BIN) -J vendor -S lib/rules.jsonnet > $@
+
+tmp/additional-grouping-%.yaml: tests/additional-grouping-%.jsonnet $(JSONNET_BIN) $(JSONNET_VENDOR) $(MIXIN_SOURCES) rules/*.libsonnet alerts/*.libsonnet
+	@mkdir -p $(@D)
+	@$(JSONNET_BIN) -J vendor -S $< > $@.tmp && mv $@.tmp $@
 
 $(OUT_DIR)/.dashboards-generated: $(JSONNET_BIN) $(JSONNET_VENDOR) mixin.libsonnet lib/dashboards.jsonnet $(DASHBOARD_SOURCES)
 	@mkdir -p $(OUT_DIR)
 	@$(JSONNET_BIN) -J vendor -m $(OUT_DIR) lib/dashboards.jsonnet
 	@touch $@
+
+$(METRICS_BIN): scripts/metrics/*.go scripts/go.mod scripts/go.sum | $(BIN_DIR)
+	@cd scripts && go build -o $(METRICS_BIN) ./metrics
+
+$(METRICS_FILE): $(METRICS_BIN) $(JSONNET_BIN) prometheus_alerts.yaml prometheus_rules.yaml $(OUT_DIR)/.dashboards-generated
+	@$(JSONNET_BIN) -J vendor -S -e 'std.manifestYamlDoc(((import "mixin.libsonnet") + (import "rules/windows.libsonnet")).prometheusRules)' > tmp/windows_rules.yaml
+	@$(METRICS_BIN) \
+		-rules prometheus_alerts.yaml \
+		-rules tmp/windows_rules.yaml \
+		-dashboards $(OUT_DIR) \
+		-output $@
+
+.PHONY: metrics
+metrics: $(METRICS_FILE)
 
 .PHONY: lint
 lint: jsonnet-lint alerts-lint dashboards-lint vale pint-lint
@@ -107,7 +147,7 @@ lint: jsonnet-lint alerts-lint dashboards-lint vale pint-lint
 .PHONY: jsonnet-lint
 jsonnet-lint: $(JSONNETLINT_BIN) $(JSONNET_VENDOR)
 	@find . -name 'vendor' -prune -o -name '*.libsonnet' -print -o -name '*.jsonnet' -print | \
-		xargs -n 1 -- $(JSONNETLINT_BIN) -J vendor
+		xargs -n 1 -P $(NPROC) -- $(JSONNETLINT_BIN) -J vendor
 
 .PHONY: alerts-lint
 alerts-lint: $(PROMTOOL_BIN) prometheus_alerts.yaml prometheus_rules.yaml
@@ -121,15 +161,16 @@ $(OUT_DIR)/.lint: $(OUT_DIR)/.dashboards-generated
 dashboards-lint: $(GRAFANA_DASHBOARD_LINTER_BIN) $(OUT_DIR)/.lint
 	# Replace $$interval:$$resolution var with $$__rate_interval to make dashboard-linter happy.
 	@sed -i -e 's/$$interval:$$resolution/$$__rate_interval/g' $(OUT_DIR)/*.json
-	@find $(OUT_DIR) -name '*.json' -print0 | xargs -n 1 -0 $(GRAFANA_DASHBOARD_LINTER_BIN) lint --strict
+	@find $(OUT_DIR) -name '*.json' -print0 | xargs -n 1 -P $(NPROC) -0 $(GRAFANA_DASHBOARD_LINTER_BIN) lint --strict
 
 .PHONY: vale
 vale: $(VALE_BIN)
-	@$(VALE_BIN) sync && \
+	@mkdir -p .vale/styles && \
+		$(VALE_BIN) sync && \
 		$(VALE_BIN) $(MD_FILES)
 
 .PHONY: pint-lint
-pint-lint: generate $(PINT_BIN)
+pint-lint: prometheus_alerts.yaml prometheus_rules.yaml $(PINT_BIN)
 	@# Pint will not exit with a non-zero status code if there are linting issues.
 	@output=$$($(PINT_BIN) -n -o -l WARN lint prometheus_alerts.yaml prometheus_rules.yaml 2>&1); \
 	if [ -n "$$output" ]; then \
@@ -142,16 +183,51 @@ clean:
 	# Remove all files and directories ignored by git.
 	git clean -Xfd .
 
+.PHONY: config-test
+config-test: $(JSONNET_BIN) $(JSONNET_VENDOR)
+	@$(JSONNET_BIN) -J vendor tests/config-test.jsonnet > /dev/null
+	@cd scripts && go test ./configtest
+
 .PHONY: test
-test: $(PROMTOOL_BIN) prometheus_alerts.yaml prometheus_rules.yaml
+test: $(PROMTOOL_BIN) config-test dashboards-test prometheus_alerts.yaml prometheus_rules.yaml $(ADDITIONAL_GROUPING_RULES) $(ADDITIONAL_GROUPING_ALERTS)
+	@cd scripts && go test ./metrics
 	@$(PROMTOOL_BIN) test rules tests/*.yaml
+
+.PHONY: dashboards-test
+dashboards-test: $(JSONNET_BIN) $(PROMTOOL_BIN)
+	@tmp=$$(mktemp -d) && \
+		trap 'rm -rf "$$tmp"' EXIT && \
+		for f in tests/dashboards/*-test.jsonnet; do \
+			$(JSONNET_BIN) -S "$$f" > "$$tmp/$$(basename "$$f" .jsonnet).yaml" || exit 1; \
+		done && \
+		$(PROMTOOL_BIN) test rules "$$tmp"/*.yaml
 
 $(BIN_DIR):
 	mkdir -p $(BIN_DIR)
 
+.PHONY: build-tools
+build-tools: $(BIN_DIR)
+	@echo Installing tools from scripts/tools.go
+	@cd scripts && go list -e -mod=mod -tags tools -f '{{ range .Imports }}{{ printf "%s\n" .}}{{end}}' ./ | xargs -t -P $(NPROC) -I % go build -mod=mod -o $(BIN_DIR) %
+
 $(TOOLING): $(BIN_DIR)
-	@echo Installing tools from hack/tools.go
-	@cd scripts && go list -e -mod=mod -tags tools -f '{{ range .Imports }}{{ printf "%s\n" .}}{{end}}' ./ | xargs -tI % go build -mod=mod -o $(BIN_DIR) %
+	@$(MAKE) build-tools
+
+# dashboard-linter is distributed as a prebuilt binary; building from source is
+# unsupported upstream because its go.mod uses a `replace` directive.
+DASHBOARD_LINTER_OS = $(shell uname -s | tr '[:upper:]' '[:lower:]')
+DASHBOARD_LINTER_ARCH = $(shell uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+DASHBOARD_LINTER_ARCHIVE = dashboard-linter_$(GRAFANA_DASHBOARD_LINTER_VERSION:v%=%)_$(DASHBOARD_LINTER_OS)_$(DASHBOARD_LINTER_ARCH).tar.gz
+DASHBOARD_LINTER_URL = https://github.com/grafana/dashboard-linter/releases/download/$(GRAFANA_DASHBOARD_LINTER_VERSION)/$(DASHBOARD_LINTER_ARCHIVE)
+
+$(GRAFANA_DASHBOARD_LINTER_BIN): | $(BIN_DIR)
+	@echo "Downloading dashboard-linter $(GRAFANA_DASHBOARD_LINTER_VERSION) ($(DASHBOARD_LINTER_OS)/$(DASHBOARD_LINTER_ARCH))"
+	@tmp=$$(mktemp -d) && \
+		curl -sSfL "$(DASHBOARD_LINTER_URL)" -o "$$tmp/$(DASHBOARD_LINTER_ARCHIVE)" && \
+		curl -sSfL "https://github.com/grafana/dashboard-linter/releases/download/$(GRAFANA_DASHBOARD_LINTER_VERSION)/checksums.txt" -o "$$tmp/checksums.txt" && \
+		(cd "$$tmp" && grep "  $(DASHBOARD_LINTER_ARCHIVE)$$" checksums.txt | shasum -a 256 -c -) && \
+		tar -xzf "$$tmp/$(DASHBOARD_LINTER_ARCHIVE)" -C "$(BIN_DIR)" dashboard-linter && \
+		rm -rf "$$tmp"
 
 ########################################
 # "check-with-upstream" workflow checks.
