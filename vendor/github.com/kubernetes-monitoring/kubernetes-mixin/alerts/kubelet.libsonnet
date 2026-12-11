@@ -1,3 +1,18 @@
+// Copyright kubernetes-mixin Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 local utils = import '../lib/utils.libsonnet';
 
 {
@@ -18,6 +33,25 @@ local utils = import '../lib/utils.libsonnet';
   },
 
   prometheusAlerts+:: {
+    local grouping = utils.grouping(
+      $._config,
+      'alertingRules',
+      'kubelet alerting rules',
+      ['condition', 'instance', 'job', 'le', 'node', 'resource', 'status', 'unit']
+    ),
+    local config = $._config {
+      groupingClusterNode: grouping.by([$._config.clusterLabel, 'node']),
+      groupingClusterInstance: grouping.by([$._config.clusterLabel, 'instance']),
+      matchingClusterInstance: grouping.by([$._config.clusterLabel, 'instance'], ['eviction_signal', 'operation_type']),
+      groupingClusterInstanceNode: grouping.by([$._config.clusterLabel, 'instance', 'node'], ['eviction_signal', 'operation_type']),
+      groupingClusterEvictionSignalInstance: grouping.by([$._config.clusterLabel, 'eviction_signal', 'instance']),
+      groupingClusterInstanceLe: grouping.by([$._config.clusterLabel, 'instance', 'le']),
+      groupingClusterInstanceLeOperationType: grouping.by([$._config.clusterLabel, 'instance', 'le', 'operation_type']),
+      // The native histogram counterpart of groupingClusterInstanceLeOperationType, without `le`.
+      groupingClusterInstanceOperationType: grouping.by([$._config.clusterLabel, 'instance', 'operation_type']),
+      groupingCluster: grouping.by([$._config.clusterLabel]),
+    },
+
     groups+: [
       {
         name: 'kubernetes-system-kubelet',
@@ -25,9 +59,9 @@ local utils = import '../lib/utils.libsonnet';
           {
             expr: |||
               kube_node_status_condition{%(kubeStateMetricsSelector)s,condition="Ready",status="true"} == 0
-              and on (%(clusterLabel)s, node)
+              and on (%(groupingClusterNode)s)
               kube_node_spec_unschedulable{%(kubeStateMetricsSelector)s} == 0
-            ||| % $._config,
+            ||| % config,
             labels: {
               severity: 'warning',
             },
@@ -44,9 +78,9 @@ local utils = import '../lib/utils.libsonnet';
             alert: 'KubeNodePressure',
             expr: |||
               kube_node_status_condition{%(kubeStateMetricsSelector)s,condition=~"(MemoryPressure|DiskPressure|PIDPressure)",status="true"} == 1
-              and on (%(clusterLabel)s, node)
+              and on (%(groupingClusterNode)s)
               kube_node_spec_unschedulable{%(kubeStateMetricsSelector)s} == 0
-            ||| % $._config,
+            ||| % config,
             labels: {
               severity: 'info',
             },
@@ -55,7 +89,7 @@ local utils = import '../lib/utils.libsonnet';
               description: '{{ $labels.node }}%s has active Condition {{ $labels.condition }}. This is caused by resource usage exceeding eviction thresholds.' % [
                 utils.ifShowMultiCluster($._config, ' on cluster {{ $labels.%(clusterLabel)s }}' % $._config),
               ],
-              summary: 'Node has as active Condition.',
+              summary: 'Node has {{ $labels.condition }} as an active Condition.',
             },
           },
           {
@@ -82,19 +116,19 @@ local utils = import '../lib/utils.libsonnet';
             // We have to ignore this special node in the KubeletTooManyPods alert.
             expr: |||
               (
-                max by (%(clusterLabel)s, instance) (
+                max by (%(groupingClusterInstance)s) (
                   kubelet_running_pods{%(kubeletSelector)s} > 1
                 )
-                * on (%(clusterLabel)s, instance) group_left(node)
-                max by (%(clusterLabel)s, instance, node) (
+                * on (%(matchingClusterInstance)s) group_left(node)
+                max by (%(groupingClusterInstanceNode)s) (
                   kubelet_node_name{%(kubeletSelector)s}
                 )
               )
-              / on (%(clusterLabel)s, node) group_left()
-              max by (%(clusterLabel)s, node) (
+              / on (%(groupingClusterNode)s) group_left()
+              max by (%(groupingClusterNode)s) (
                 kube_node_status_capacity{%(kubeStateMetricsSelector)s, resource="pods"} != 1
               ) > 0.95
-            ||| % $._config,
+            ||| % config,
             'for': '15m',
             labels: {
               severity: 'info',
@@ -109,10 +143,10 @@ local utils = import '../lib/utils.libsonnet';
           {
             alert: 'KubeNodeReadinessFlapping',
             expr: |||
-              sum(changes(kube_node_status_condition{%(kubeStateMetricsSelector)s,status="true",condition="Ready"}[15m])) by (%(clusterLabel)s, node) > 2
-              and on (%(clusterLabel)s, node)
+              sum(changes(kube_node_status_condition{%(kubeStateMetricsSelector)s,status="true",condition="Ready"}[15m])) by (%(groupingClusterNode)s) > 2
+              and on (%(groupingClusterNode)s)
               kube_node_spec_unschedulable{%(kubeStateMetricsSelector)s} == 0
-            ||| % $._config,
+            ||| % config,
             'for': '15m',
             labels: {
               severity: 'warning',
@@ -127,13 +161,13 @@ local utils = import '../lib/utils.libsonnet';
           {
             alert: 'KubeNodeEviction',
             expr: |||
-              sum(rate(kubelet_evictions{%(kubeletSelector)s}[15m])) by(%(clusterLabel)s, eviction_signal, instance)
-              * on (%(clusterLabel)s, instance) group_left(node)
-              max by (%(clusterLabel)s, instance, node) (
+              sum(rate(kubelet_evictions{%(kubeletSelector)s}[15m])) by(%(groupingClusterEvictionSignalInstance)s)
+              * on (%(matchingClusterInstance)s) group_left(node)
+              max by (%(groupingClusterInstanceNode)s) (
                 kubelet_node_name{%(kubeletSelector)s}
               )
               > %(KubeNodeEvictionRateThreshold)s
-            ||| % $._config,
+            ||| % config,
             labels: {
               severity: 'info',
             },
@@ -147,9 +181,14 @@ local utils = import '../lib/utils.libsonnet';
           },
           {
             alert: 'KubeletPlegDurationHigh',
-            expr: |||
-              node_quantile:kubelet_pleg_relist_duration_seconds:histogram_quantile{quantile="0.99"} >= 10
-            ||| % $._config,
+            expr:
+              assert std.isArray(grouping.requireRecorded(
+                [$._config.clusterLabel, 'instance', 'node', 'quantile', 'le'],
+                'KubeletPlegDurationHigh'
+              ));
+              |||
+                node_quantile:kubelet_pleg_relist_duration_seconds:histogram_quantile{quantile="0.99"} >= 10
+              ||| % $._config,
             'for': '5m',
             labels: {
               severity: 'warning',
@@ -163,20 +202,34 @@ local utils = import '../lib/utils.libsonnet';
           },
           {
             alert: 'KubeletPodStartUpLatencyHigh',
-            expr: |||
-              histogram_quantile(0.99,
-                sum by (%(clusterLabel)s, instance, le) (
-                  topk by (%(clusterLabel)s, instance, le, operation_type) (1,
-                    rate(kubelet_pod_worker_duration_seconds_bucket{%(kubeletSelector)s}[5m])
-                  )
-                )
-              )
-              * on(%(clusterLabel)s, instance) group_left(node)
-              topk by (%(clusterLabel)s, instance, node) (1,
-                kubelet_node_name{%(kubeletSelector)s}
-              )
-              > 60
-            ||| % $._config,
+            expr: (if $._config.nativeHistograms then |||
+                     histogram_quantile(0.99,
+                       sum by (%(groupingClusterInstance)s) (
+                         rate(kubelet_pod_worker_duration_seconds{%(kubeletSelector)s}[5m])
+                         and topk by (%(groupingClusterInstanceOperationType)s) (1,
+                           histogram_count(rate(kubelet_pod_worker_duration_seconds{%(kubeletSelector)s}[5m]))
+                         )
+                       )
+                     )
+                     * on(%(matchingClusterInstance)s) group_left(node)
+                     topk by (%(groupingClusterInstanceNode)s) (1,
+                       kubelet_node_name{%(kubeletSelector)s}
+                     )
+                     > 60
+                   ||| else |||
+                     histogram_quantile(0.99,
+                       sum by (%(groupingClusterInstanceLe)s) (
+                         topk by (%(groupingClusterInstanceLeOperationType)s) (1,
+                           rate(kubelet_pod_worker_duration_seconds_bucket{%(kubeletSelector)s}[5m])
+                         )
+                       )
+                     )
+                     * on(%(matchingClusterInstance)s) group_left(node)
+                     topk by (%(groupingClusterInstanceNode)s) (1,
+                       kubelet_node_name{%(kubeletSelector)s}
+                     )
+                     > 60
+                   |||) % config,
             'for': '15m',
             labels: {
               severity: 'warning',
@@ -280,9 +333,30 @@ local utils = import '../lib/utils.libsonnet';
               summary: 'Kubelet has failed to renew its server certificate.',
             },
           },
-          (import '../lib/absent_alert.libsonnet') {
+          (import '../lib/instance_unreachable_alert.libsonnet') {
             componentName:: 'Kubelet',
             selector:: $._config.kubeletSelector,
+          },
+          {
+            // Use kube-state-metrics as an anchor to detect kubelet down while
+            // preserving the cluster label. This fires when kube-state-metrics
+            // reports nodes exist but no kubelet targets are up for that cluster.
+            alert: 'KubeletDown',
+            expr: |||
+              count by (%(groupingCluster)s) (kube_node_info{%(kubeStateMetricsSelector)s})
+              unless on (%(groupingCluster)s)
+              count by (%(groupingCluster)s) (up{%(kubeletSelector)s} == 1)
+            ||| % config,
+            'for': '15m',
+            labels: {
+              severity: 'critical',
+            },
+            annotations: {
+              description: 'Kubelet has disappeared from Prometheus target discovery%s.' % [
+                utils.ifShowMultiCluster($._config, ' on cluster {{ $labels.%(clusterLabel)s }}' % $._config),
+              ],
+              summary: 'Target disappeared from Prometheus target discovery.',
+            },
           },
         ],
       },

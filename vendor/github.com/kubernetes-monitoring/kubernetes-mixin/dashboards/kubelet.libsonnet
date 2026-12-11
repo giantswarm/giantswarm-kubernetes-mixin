@@ -1,3 +1,18 @@
+// Copyright kubernetes-mixin Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 local g = import 'github.com/grafana/grafonnet/gen/grafonnet-latest/main.libsonnet';
 
 local prometheus = g.query.prometheus;
@@ -10,7 +25,7 @@ local var = g.dashboard.variable;
     stat.new(title)
     + stat.options.withColorMode('none')
     + stat.standardOptions.withUnit(unit)
-    + stat.queryOptions.withInterval($._config.grafanaK8s.minimumTimeInterval)
+    + stat.queryOptions.withInterval('$interval')
     + stat.queryOptions.withTargets([
       prometheus.new('${datasource}', query)
       + prometheus.withInstant(true),
@@ -29,7 +44,7 @@ local var = g.dashboard.variable;
         + timeSeries.fieldConfig.defaults.custom.withShowPoints('never')
         + timeSeries.fieldConfig.defaults.custom.withFillOpacity(10)
         + timeSeries.fieldConfig.defaults.custom.withSpanNulls(true)
-        + timeSeries.queryOptions.withInterval($._config.grafanaK8s.minimumTimeInterval),
+        + timeSeries.queryOptions.withInterval('$interval'),
     },
 
   grafanaDashboards+:: {
@@ -81,7 +96,7 @@ local var = g.dashboard.variable;
         statRunningPods:
           statPanel('Running Pods', 'none', 'sum(kubelet_running_pods{%(clusterLabel)s="$cluster", %(kubeletSelector)s, instance=~"$instance"})' % $._config),
         statRunningContainers:
-          statPanel('Running Containers', 'none', 'sum(kubelet_running_containers{%(clusterLabel)s="$cluster", %(kubeletSelector)s, instance=~"$instance"})' % $._config),
+          statPanel('Running Containers', 'none', 'sum(kubelet_running_containers{%(clusterLabel)s="$cluster", %(kubeletSelector)s, container_state="running", instance=~"$instance"})' % $._config),
         statActualVolumeCount:
           statPanel('Actual Volume Count', 'none', 'sum(volume_manager_total_volumes{%(clusterLabel)s="$cluster", %(kubeletSelector)s, instance=~"$instance", state="actual_state_of_world"})' % $._config),
         statDesiredVolumeCount:
@@ -107,34 +122,64 @@ local var = g.dashboard.variable;
           tsPanel.new('Operation Duration 99th quantile')
           + tsPanel.standardOptions.withUnit('s')
           + tsPanel.queryOptions.withTargets([
-            prometheus.new('${datasource}', 'histogram_quantile(0.99, sum(rate(kubelet_runtime_operations_duration_seconds_bucket{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, operation_type, le))' % $._config)
+            prometheus.new(
+              '${datasource}',
+              (if $._config.nativeHistograms
+               then 'histogram_quantile(0.99, sum(rate(kubelet_runtime_operations_duration_seconds{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, operation_type))'
+               else 'histogram_quantile(0.99, sum(rate(kubelet_runtime_operations_duration_seconds_bucket{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, operation_type, le))') % $._config
+            )
             + prometheus.withLegendFormat('{{instance}} {{operation_type}}'),
           ]),
         tsPodStartRate:
           tsPanel.new('Pod Start Rate')
           + tsPanel.standardOptions.withUnit('ops')
           + tsPanel.queryOptions.withTargets([
-            prometheus.new('${datasource}', 'sum(rate(kubelet_pod_start_duration_seconds_count{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance)' % $._config)
+            prometheus.new(
+              '${datasource}',
+              (if $._config.nativeHistograms
+               then 'sum(histogram_count(rate(kubelet_pod_start_duration_seconds{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s]))) by (instance)'
+               else 'sum(rate(kubelet_pod_start_duration_seconds_count{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance)') % $._config
+            )
             + prometheus.withLegendFormat('{{instance}} pod'),
 
-            prometheus.new('${datasource}', 'sum(rate(kubelet_pod_worker_duration_seconds_count{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance)' % $._config)
+            prometheus.new(
+              '${datasource}',
+              (if $._config.nativeHistograms
+               then 'sum(histogram_count(rate(kubelet_pod_worker_duration_seconds{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s]))) by (instance)'
+               else 'sum(rate(kubelet_pod_worker_duration_seconds_count{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance)') % $._config
+            )
             + prometheus.withLegendFormat('{{instance}} worker'),
           ]),
         tsPodStartDuration:
           tsPanel.new('Pod Start Duration')
           + tsPanel.standardOptions.withUnit('s')
           + tsPanel.queryOptions.withTargets([
-            prometheus.new('${datasource}', 'histogram_quantile(0.99, sum(rate(kubelet_pod_start_duration_seconds_bucket{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, le))' % $._config)
+            prometheus.new(
+              '${datasource}',
+              (if $._config.nativeHistograms
+               then 'histogram_quantile(0.99, sum(rate(kubelet_pod_start_duration_seconds{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance))'
+               else 'histogram_quantile(0.99, sum(rate(kubelet_pod_start_duration_seconds_bucket{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, le))') % $._config
+            )
             + prometheus.withLegendFormat('{{instance}} pod'),
 
-            prometheus.new('${datasource}', 'histogram_quantile(0.99, sum(rate(kubelet_pod_worker_duration_seconds_bucket{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, le))' % $._config)
+            prometheus.new(
+              '${datasource}',
+              (if $._config.nativeHistograms
+               then 'histogram_quantile(0.99, sum(rate(kubelet_pod_worker_duration_seconds{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance))'
+               else 'histogram_quantile(0.99, sum(rate(kubelet_pod_worker_duration_seconds_bucket{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, le))') % $._config
+            )
             + prometheus.withLegendFormat('{{instance}} worker'),
           ]),
         tsStorageOperationRate:
           tsPanel.new('Storage Operation Rate')
           + tsPanel.standardOptions.withUnit('ops')
           + tsPanel.queryOptions.withTargets([
-            prometheus.new('${datasource}', 'sum(rate(storage_operation_duration_seconds_count{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, operation_name, volume_plugin)' % $._config)
+            prometheus.new(
+              '${datasource}',
+              (if $._config.nativeHistograms
+               then 'sum(histogram_count(rate(storage_operation_duration_seconds{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s]))) by (instance, operation_name, volume_plugin)'
+               else 'sum(rate(storage_operation_duration_seconds_count{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, operation_name, volume_plugin)') % $._config
+            )
             + prometheus.withLegendFormat('{{instance}} {{operation_name}} {{volume_plugin}}'),
           ]),
         tsStorageOperationErrorRate:
@@ -148,42 +193,72 @@ local var = g.dashboard.variable;
           tsPanel.new('Storage Operation Duration 99th quantile')
           + tsPanel.standardOptions.withUnit('s')
           + tsPanel.queryOptions.withTargets([
-            prometheus.new('${datasource}', 'histogram_quantile(0.99, sum(rate(storage_operation_duration_seconds_bucket{%(clusterLabel)s="$cluster", %(kubeletSelector)s, instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, operation_name, volume_plugin, le))' % $._config)
+            prometheus.new(
+              '${datasource}',
+              (if $._config.nativeHistograms
+               then 'histogram_quantile(0.99, sum(rate(storage_operation_duration_seconds{%(clusterLabel)s="$cluster", %(kubeletSelector)s, instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, operation_name, volume_plugin))'
+               else 'histogram_quantile(0.99, sum(rate(storage_operation_duration_seconds_bucket{%(clusterLabel)s="$cluster", %(kubeletSelector)s, instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, operation_name, volume_plugin, le))') % $._config
+            )
             + prometheus.withLegendFormat('{{instance}} {{operation_name}} {{volume_plugin}}'),
           ]),
         tsCgroupManagerOperationRate:
           tsPanel.new('Cgroup manager operation rate')
           + tsPanel.standardOptions.withUnit('ops')
           + tsPanel.queryOptions.withTargets([
-            prometheus.new('${datasource}', 'sum(rate(kubelet_cgroup_manager_duration_seconds_count{%(clusterLabel)s="$cluster", %(kubeletSelector)s, instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, operation_type)' % $._config)
+            prometheus.new(
+              '${datasource}',
+              (if $._config.nativeHistograms
+               then 'sum(histogram_count(rate(kubelet_cgroup_manager_duration_seconds{%(clusterLabel)s="$cluster", %(kubeletSelector)s, instance=~"$instance"}[%(grafanaIntervalVar)s]))) by (instance, operation_type)'
+               else 'sum(rate(kubelet_cgroup_manager_duration_seconds_count{%(clusterLabel)s="$cluster", %(kubeletSelector)s, instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, operation_type)') % $._config
+            )
             + prometheus.withLegendFormat('{{operation_type}}'),
           ]),
         tsCgroupManagerOperationDuration:
           tsPanel.new('Cgroup manager 99th quantile')
           + tsPanel.standardOptions.withUnit('s')
           + tsPanel.queryOptions.withTargets([
-            prometheus.new('${datasource}', 'histogram_quantile(0.99, sum(rate(kubelet_cgroup_manager_duration_seconds_bucket{%(clusterLabel)s="$cluster", %(kubeletSelector)s, instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, operation_type, le))' % $._config)
+            prometheus.new(
+              '${datasource}',
+              (if $._config.nativeHistograms
+               then 'histogram_quantile(0.99, sum(rate(kubelet_cgroup_manager_duration_seconds{%(clusterLabel)s="$cluster", %(kubeletSelector)s, instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, operation_type))'
+               else 'histogram_quantile(0.99, sum(rate(kubelet_cgroup_manager_duration_seconds_bucket{%(clusterLabel)s="$cluster", %(kubeletSelector)s, instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, operation_type, le))') % $._config
+            )
             + prometheus.withLegendFormat('{{instance}} {{operation_type}}'),
           ]),
         tsPlegRelistRate:
           tsPanel.new('PLEG relist rate')
           + tsPanel.standardOptions.withUnit('ops')
           + tsPanel.queryOptions.withTargets([
-            prometheus.new('${datasource}', 'sum(rate(kubelet_pleg_relist_duration_seconds_count{%(clusterLabel)s="$cluster", %(kubeletSelector)s, instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance)' % $._config)
+            prometheus.new(
+              '${datasource}',
+              (if $._config.nativeHistograms
+               then 'sum(histogram_count(rate(kubelet_pleg_relist_duration_seconds{%(clusterLabel)s="$cluster", %(kubeletSelector)s, instance=~"$instance"}[%(grafanaIntervalVar)s]))) by (instance)'
+               else 'sum(rate(kubelet_pleg_relist_duration_seconds_count{%(clusterLabel)s="$cluster", %(kubeletSelector)s, instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance)') % $._config
+            )
             + prometheus.withLegendFormat('{{instance}}'),
           ]),
         tsPlegRelistInterval:
           tsPanel.new('PLEG relist interval')
           + tsPanel.standardOptions.withUnit('s')
           + tsPanel.queryOptions.withTargets([
-            prometheus.new('${datasource}', 'histogram_quantile(0.99, sum(rate(kubelet_pleg_relist_interval_seconds_bucket{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, le))' % $._config)
+            prometheus.new(
+              '${datasource}',
+              (if $._config.nativeHistograms
+               then 'histogram_quantile(0.99, sum(rate(kubelet_pleg_relist_interval_seconds{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance))'
+               else 'histogram_quantile(0.99, sum(rate(kubelet_pleg_relist_interval_seconds_bucket{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, le))') % $._config
+            )
             + prometheus.withLegendFormat('{{instance}}'),
           ]),
         tsPlegRelistDuration:
           tsPanel.new('PLEG relist duration')
           + tsPanel.standardOptions.withUnit('s')
           + tsPanel.queryOptions.withTargets([
-            prometheus.new('${datasource}', 'histogram_quantile(0.99, sum(rate(kubelet_pleg_relist_duration_seconds_bucket{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, le))' % $._config)
+            prometheus.new(
+              '${datasource}',
+              (if $._config.nativeHistograms
+               then 'histogram_quantile(0.99, sum(rate(kubelet_pleg_relist_duration_seconds{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance))'
+               else 'histogram_quantile(0.99, sum(rate(kubelet_pleg_relist_duration_seconds_bucket{%(clusterLabel)s="$cluster",%(kubeletSelector)s,instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, le))') % $._config
+            )
             + prometheus.withLegendFormat('{{instance}}'),
           ]),
         tsRpcRate:
@@ -206,7 +281,12 @@ local var = g.dashboard.variable;
           tsPanel.new('Request duration 99th quantile')
           + tsPanel.standardOptions.withUnit('s')
           + tsPanel.queryOptions.withTargets([
-            prometheus.new('${datasource}', 'histogram_quantile(0.99, sum(rate(rest_client_request_duration_seconds_bucket{%(clusterLabel)s="$cluster",%(kubeletSelector)s, instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, verb, le))' % $._config)
+            prometheus.new(
+              '${datasource}',
+              (if $._config.nativeHistograms
+               then 'histogram_quantile(0.99, sum(rate(rest_client_request_duration_seconds{%(clusterLabel)s="$cluster",%(kubeletSelector)s, instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, verb))'
+               else 'histogram_quantile(0.99, sum(rate(rest_client_request_duration_seconds_bucket{%(clusterLabel)s="$cluster",%(kubeletSelector)s, instance=~"$instance"}[%(grafanaIntervalVar)s])) by (instance, verb, le))') % $._config
+            )
             + prometheus.withLegendFormat('{{instance}} {{verb}}'),
           ]),
         tsMemory:
