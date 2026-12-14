@@ -1,3 +1,18 @@
+// Copyright kubernetes-mixin Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 local utils = import '../lib/utils.libsonnet';
 
 {
@@ -9,6 +24,23 @@ local utils = import '../lib/utils.libsonnet';
   },
 
   prometheusAlerts+:: {
+    local grouping = utils.grouping(
+      $._config,
+      'alertingRules',
+      'kube-apiserver alerting rules',
+      ['code', 'le', 'long', 'resource', 'scope', 'short'],
+      [$._config.namespaceLabel, 'service', 'endpoint']
+    ),
+    // The burn-rate alert reads recording rules, so its labels must be recorded too. The check
+    // also applies when no SLO windows are configured.
+    assert std.isArray(grouping.requireRecorded([$._config.clusterLabel, 'verb'], 'KubeAPIErrorBudgetBurn')),
+    local config = $._config {
+      groupingCluster: grouping.by([$._config.clusterLabel]),
+      matchingCertificate: grouping.by(['job', $._config.clusterLabel, 'instance']),
+      groupingAggregatedAPIErrors: grouping.by([$._config.clusterLabel, 'instance', 'name', 'reason']),
+      groupingAggregatedAPIDown: grouping.by(['name', 'namespace', $._config.clusterLabel]),
+    },
+
     groups+: [
       {
         name: 'kube-apiserver-slos',
@@ -20,12 +52,12 @@ local utils = import '../lib/utils.libsonnet';
               and on(%s)
               sum by(%s) (apiserver_request:burnrate%s) > (%.2f * %.5f)
             ||| % [
-              $._config.clusterLabel,
+              config.groupingCluster,
               w.long,
               w.factor,
               (1 - $._config.SLOs.apiserver.target),
-              $._config.clusterLabel,
-              $._config.clusterLabel,
+              config.groupingCluster,
+              config.groupingCluster,
               w.short,
               w.factor,
               (1 - $._config.SLOs.apiserver.target),
@@ -36,10 +68,10 @@ local utils = import '../lib/utils.libsonnet';
               long: '%(long)s' % w,
             },
             annotations: {
-              description: 'The API server is burning too much error budget%s.' % [
+              description: 'The Kube API server is burning too much error budget%s.' % [
                 utils.ifShowMultiCluster($._config, ' on cluster {{ $labels.%(clusterLabel)s }}' % $._config),
               ],
-              summary: 'The API server is burning too much error budget.',
+              summary: 'The Kube API server is burning too much error budget.',
             },
             'for': '%(for)s' % w,
           }
@@ -51,11 +83,15 @@ local utils = import '../lib/utils.libsonnet';
         rules: [
           {
             alert: 'KubeClientCertificateExpiration',
-            expr: |||
-              histogram_quantile(0.01, sum without (%(namespaceLabel)s, service, endpoint) (rate(apiserver_client_certificate_expiration_seconds_bucket{%(kubeApiserverSelector)s}[5m]))) < %(certExpirationWarningSeconds)s
-              and
-              on(job, %(clusterLabel)s, instance) apiserver_client_certificate_expiration_seconds_count{%(kubeApiserverSelector)s} > 0
-            ||| % $._config,
+            expr: (if $._config.nativeHistograms then |||
+                     histogram_quantile(0.01, sum without (%(namespaceLabel)s, service, endpoint) (rate(apiserver_client_certificate_expiration_seconds{%(kubeApiserverSelector)s}[5m]))) < %(certExpirationWarningSeconds)s
+                     and
+                     on(%(matchingCertificate)s) histogram_count(apiserver_client_certificate_expiration_seconds{%(kubeApiserverSelector)s}) > 0
+                   ||| else |||
+                     histogram_quantile(0.01, sum without (%(namespaceLabel)s, service, endpoint) (rate(apiserver_client_certificate_expiration_seconds_bucket{%(kubeApiserverSelector)s}[5m]))) < %(certExpirationWarningSeconds)s
+                     and
+                     on(%(matchingCertificate)s) apiserver_client_certificate_expiration_seconds_count{%(kubeApiserverSelector)s} > 0
+                   |||) % config,
             'for': '5m',
             labels: {
               severity: 'warning',
@@ -70,11 +106,15 @@ local utils = import '../lib/utils.libsonnet';
           },
           {
             alert: 'KubeClientCertificateExpiration',
-            expr: |||
-              histogram_quantile(0.01, sum without (%(namespaceLabel)s, service, endpoint) (rate(apiserver_client_certificate_expiration_seconds_bucket{%(kubeApiserverSelector)s}[5m]))) < %(certExpirationCriticalSeconds)s
-              and
-              on(job, %(clusterLabel)s, instance) apiserver_client_certificate_expiration_seconds_count{%(kubeApiserverSelector)s} > 0
-            ||| % $._config,
+            expr: (if $._config.nativeHistograms then |||
+                     histogram_quantile(0.01, sum without (%(namespaceLabel)s, service, endpoint) (rate(apiserver_client_certificate_expiration_seconds{%(kubeApiserverSelector)s}[5m]))) < %(certExpirationCriticalSeconds)s
+                     and
+                     on(%(matchingCertificate)s) histogram_count(apiserver_client_certificate_expiration_seconds{%(kubeApiserverSelector)s}) > 0
+                   ||| else |||
+                     histogram_quantile(0.01, sum without (%(namespaceLabel)s, service, endpoint) (rate(apiserver_client_certificate_expiration_seconds_bucket{%(kubeApiserverSelector)s}[5m]))) < %(certExpirationCriticalSeconds)s
+                     and
+                     on(%(matchingCertificate)s) apiserver_client_certificate_expiration_seconds_count{%(kubeApiserverSelector)s} > 0
+                   |||) % config,
             'for': '5m',
             labels: {
               severity: 'critical',
@@ -90,8 +130,8 @@ local utils = import '../lib/utils.libsonnet';
           {
             alert: 'KubeAggregatedAPIErrors',
             expr: |||
-              sum by(%(clusterLabel)s, instance, name, reason)(increase(aggregator_unavailable_apiservice_total{%(kubeApiserverSelector)s}[1m])) > 0
-            ||| % $._config,
+              sum by(%(groupingAggregatedAPIErrors)s)(increase(aggregator_unavailable_apiservice_total{%(kubeApiserverSelector)s}[1m])) > 0
+            ||| % config,
             'for': '10m',
             labels: {
               severity: 'warning',
@@ -106,8 +146,8 @@ local utils = import '../lib/utils.libsonnet';
           {
             alert: 'KubeAggregatedAPIDown',
             expr: |||
-              (1 - max by(name, namespace, %(clusterLabel)s)(avg_over_time(aggregator_unavailable_apiservice{%(kubeApiserverSelector)s}[10m]))) * 100 < 85
-            ||| % $._config,
+              (1 - max by(%(groupingAggregatedAPIDown)s)(avg_over_time(aggregator_unavailable_apiservice{%(kubeApiserverSelector)s}[10m]))) * 100 < 85
+            ||| % config,
             'for': '5m',
             labels: {
               severity: 'warning',
@@ -123,11 +163,15 @@ local utils = import '../lib/utils.libsonnet';
             componentName:: 'KubeAPI',
             selector:: $._config.kubeApiserverSelector,
           },
+          (import '../lib/instance_unreachable_alert.libsonnet') {
+            componentName:: 'KubeAPI',
+            selector:: $._config.kubeApiserverSelector,
+          },
           {
             alert: 'KubeAPITerminatedRequests',
             expr: |||
-              sum by(%(clusterLabel)s) (rate(apiserver_request_terminations_total{%(kubeApiserverSelector)s}[10m])) / ( sum by(%(clusterLabel)s) (rate(apiserver_request_total{%(kubeApiserverSelector)s}[10m])) + sum by(%(clusterLabel)s) (rate(apiserver_request_terminations_total{%(kubeApiserverSelector)s}[10m])) ) > 0.20
-            ||| % $._config,
+              sum by(%(groupingCluster)s) (rate(apiserver_request_terminations_total{%(kubeApiserverSelector)s}[10m])) / ( sum by(%(groupingCluster)s) (rate(apiserver_request_total{%(kubeApiserverSelector)s}[10m])) + sum by(%(groupingCluster)s) (rate(apiserver_request_terminations_total{%(kubeApiserverSelector)s}[10m])) ) > 0.20
+            ||| % config,
             labels: {
               severity: 'warning',
             },

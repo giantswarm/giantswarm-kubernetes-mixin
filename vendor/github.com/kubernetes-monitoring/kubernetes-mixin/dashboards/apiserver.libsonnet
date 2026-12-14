@@ -1,3 +1,18 @@
+// Copyright kubernetes-mixin Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 local g = import 'github.com/grafana/grafonnet/gen/grafonnet-latest/main.libsonnet';
 local var = g.dashboard.variable;
 local stat = g.panel.stat;
@@ -17,7 +32,7 @@ local override = ts.standardOptions.override;
         + ts.options.legend.withAsTable()
         + ts.options.legend.withPlacement('right')
         + ts.options.tooltip.withMode('single')
-        + ts.queryOptions.withInterval($._config.grafanaK8s.minimumTimeInterval),
+        + ts.queryOptions.withInterval('$interval'),
     },
 
   local mystatpanel(title, description, query) =
@@ -26,7 +41,7 @@ local override = ts.standardOptions.override;
     + stat.panelOptions.withGridPos(w=6)
     + stat.standardOptions.withUnit('percentunit')
     + stat.standardOptions.withDecimals(3)
-    + stat.queryOptions.withInterval($._config.grafanaK8s.minimumTimeInterval)
+    + stat.queryOptions.withInterval('$interval')
     + stat.queryOptions.withTargets([
       g.query.prometheus.new(
         '${datasource}',
@@ -103,8 +118,8 @@ local override = ts.standardOptions.override;
           + stat.panelOptions.withGridPos(w=8),
 
         errorBudget:
-          timeSeries.new('ErrorBudget (%dd) > %.3f%%' % [$._config.SLOs.apiserver.days, 100 * $._config.SLOs.apiserver.target])
-          + timeSeries.panelOptions.withDescription('How much error budget is left looking at our %.3f%% availability guarantees?' % $._config.SLOs.apiserver.target)
+          timeSeries.new('Error Budget (%dd) > %.3f%%' % [$._config.SLOs.apiserver.days, 100 * $._config.SLOs.apiserver.target])
+          + timeSeries.panelOptions.withDescription('How much error budget is left looking at our %.3f%% availability guarantee?' % (100 * $._config.SLOs.apiserver.target))
           + timeSeries.panelOptions.withGridPos(w=16)
           + timeSeries.standardOptions.withUnit('percentunit')
           + timeSeries.standardOptions.withDecimals(3)
@@ -114,7 +129,7 @@ local override = ts.standardOptions.override;
               '${datasource}',
               '100 * (apiserver_request:availability%dd{verb="all", %(clusterLabel)s="$cluster"} - %f)' % [$._config.SLOs.apiserver.days, $._config.clusterLabel, $._config.SLOs.apiserver.target],
             )
-            + g.query.prometheus.withLegendFormat('errorbudget'),
+            + g.query.prometheus.withLegendFormat('error budget'),
           ]),
 
         readAvailability:
@@ -216,7 +231,9 @@ local override = ts.standardOptions.override;
           + timeSeries.queryOptions.withTargets([
             g.query.prometheus.new(
               '${datasource}',
-              'histogram_quantile(0.99, sum(rate(workqueue_queue_duration_seconds_bucket{%(kubeApiserverSelector)s, instance=~"$instance", %(clusterLabel)s="$cluster"}[%(grafanaIntervalVar)s])) by (instance, name, le))' % $._config,
+              (if $._config.nativeHistograms
+               then 'histogram_quantile(0.99, sum(rate(workqueue_queue_duration_seconds{%(kubeApiserverSelector)s, instance=~"$instance", %(clusterLabel)s="$cluster"}[%(grafanaIntervalVar)s])) by (instance, name))'
+               else 'histogram_quantile(0.99, sum(rate(workqueue_queue_duration_seconds_bucket{%(kubeApiserverSelector)s, instance=~"$instance", %(clusterLabel)s="$cluster"}[%(grafanaIntervalVar)s])) by (instance, name, le))') % $._config,
             )
             + g.query.prometheus.withLegendFormat('{{instance}} {{name}}'),
           ]),

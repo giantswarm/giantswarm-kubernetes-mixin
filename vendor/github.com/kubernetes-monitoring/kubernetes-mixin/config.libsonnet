@@ -1,3 +1,18 @@
+// Copyright kubernetes-mixin Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 {
   _config+:: {
     SLOs: {
@@ -51,6 +66,7 @@
       'k8s-resources-multicluster.json': std.md5('k8s-resources-multicluster.json'),
       'k8s-resources-namespace.json': std.md5('k8s-resources-namespace.json'),
       'k8s-resources-node.json': std.md5('k8s-resources-node.json'),
+      'k8s-resources-nodes-overview.json': std.md5('k8s-resources-nodes-overview.json'),
       'k8s-resources-pod.json': std.md5('k8s-resources-pod.json'),
       'k8s-resources-windows-cluster.json': std.md5('k8s-resources-windows-cluster.json'),
       'k8s-resources-windows-namespace.json': std.md5('k8s-resources-windows-namespace.json'),
@@ -84,7 +100,12 @@
 
       // The default refresh time for all dashboards, default to 10s
       refresh: '10s',
-      minimumTimeInterval: '1m',
+
+      // Panels' min interval follows the `interval` dashboard variable. Its default, 'auto',
+      // divides the time range into intervalAutoCount steps, but not below minimumTimeInterval.
+      minimumTimeInterval: if $._config.grafana72 then '15s' else '1m',
+      intervalAutoCount: 300,
+      intervalOptions: ['15s', '30s', '1m', '5m', '15m', '30m', '1h', '6h', '1d'],
 
       // Timezone for Grafana dashboards:: UTC, browser, ...
       grafanaTimezone: 'UTC',
@@ -94,9 +115,17 @@
     units: {
       // Use 'bps' for bits per second (SI), or 'binBps' for bytes per second (IEC).
       network: 'bps',
+
+      // Use a multiplier of 8 when using a "bits" unit (e.g. 'bps'), or 1 when using a "bytes" unit (e.g. 'binBps').
+      networkMultiplier: 8,
+
+      // Returns "Bytes" if networkMultiplier is 1, or "Bits" if networkMultiplier is 8
+      networkUnitLabel: if self.networkMultiplier == 1 then 'Bytes' else 'Bits',
     },
 
-    // Opt-in to multiCluster dashboards by overriding this and the clusterLabel.
+    // Opt in to multi-cluster dashboards and cluster-aware resource overcommit alerts.
+    // Supported additional alert grouping dimensions are retained by overcommit alerts
+    // only when this is enabled.
     showMultiCluster: false,
     clusterLabel: 'cluster',
 
@@ -126,7 +155,40 @@
     // Default timeout value for k8s Jobs. The jobs which are active beyond this duration would trigger KubeJobNotCompleted alert.
     kubeJobTimeoutDuration: 12 * 60 * 60,
 
+    // This selector allows an admin to 'pre-mark' a Job (e.g. a long-running batch/Spark job)
+    // so that the KubeJobNotCompleted alert will not fire for it. With the default selector,
+    // adding a label `excluded-from-alerts: 'true'` to the Job will have the desired effect.
+    kubeJobExcludedSelector: 'label_excluded_from_alerts="true"',
+
     // Controls workload_type label value format: false = lowercase, true = PascalCase
     usePascalCaseForWorkloadTypeLabelValues: false,
+
+    // Generate rules/alerts/dashboards that consume native histograms
+    // instead of classic _bucket-based ones.
+    nativeHistograms: false,
+
+    // Additional grouping instructions for `by` and `on` expressions.
+    additionalGrouping: {
+      // Additional groups for existing `by` and `on` expressions in recordingRules.
+      // Expressions without existing grouping or matching remain unchanged.
+      // Labels must already exist on every metric and intermediate rule in a query;
+      // one-sided labels are not propagated with `group_left` or `group_right`, except where a
+      // rule already joins the label from one side and keeps it out of the matching labels.
+      // Generation fails when a grouping-aware rule cannot preserve a configured label.
+      // Generation fails when a configured label is removed by a `without` aggregation.
+      recordingRules: [],
+
+      // Additional groups for existing `by` and required `on` expressions in alertingRules.
+      // Direct expressions, absent alerts, and global single-cluster overcommit expressions
+      // remain unchanged unless an eligible resource alert is wrapped for label enrichment.
+      // Additional grouping labels that are also enrichment payloads stay in group_left()
+      // instead of being appended as matching keys; intrinsic identity keys remain matched.
+      // The same label-presence and no-propagation constraints as recordingRules apply.
+      // Generation fails when a grouping-aware rule cannot preserve a configured label.
+      // Generation fails when a configured label is removed by a `without` aggregation.
+      // Recording-backed alerts also require the label in `recordingRules`.
+      // Resource overcommit alerts apply these groups only when `showMultiCluster` is enabled.
+      alertingRules: [],
+    },
   },
 }
